@@ -15,10 +15,13 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BotCommand,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeDefault,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
+    MenuButtonCommands,
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
@@ -35,9 +38,6 @@ ADMIN_ID = 1442356114
 BIKE_MODEL = "U2 Pro"
 
 BILLING_NOTE = "📅 <i>Расчет идет по календарным неделям.</i>"
-
-# Файл для хранения активных заявок (на постоянном диске контейнера)
-REQUESTS_FILE = Path("active_requests.json")
 
 BATTERIES = {
     "30ah": "30Ah",
@@ -118,22 +118,57 @@ class BuyoutForm(StatesGroup):
     entering_phone = State()
 
 
-# ==================== ХРАНИЛИЩЕ ЗАЯВОК ====================
-def load_requests() -> list[dict]:
-    if not REQUESTS_FILE.exists():
-        return []
-    try:
-        data = json.loads(REQUESTS_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception as exc:
-        logger.error("Ошибка чтения %s: %s", REQUESTS_FILE, exc)
-        return []
+# ==================== ХРАНИЛИЩЕ ЗАЯВОК (RAM + ДИСК) ====================
+REQUESTS_CACHE: list[dict] = []
+REQUESTS_FILE: Path | None = None
 
 
-def save_requests(items: list[dict]) -> None:
+def _candidate_storage_paths() -> list[Path]:
+    base_dir = Path(__file__).resolve().parent
+    return [
+        base_dir / "active_requests.json",
+        Path.cwd() / "active_requests.json",
+        Path("/tmp/ecosfera_active_requests.json"),
+    ]
+
+
+def init_storage() -> None:
+    """Находит доступный для записи файл и загружает заявки в память."""
+    global REQUESTS_FILE, REQUESTS_CACHE
+
+    # 1. Сначала пробуем прочитать уже существующий файл, если он есть
+    for path in _candidate_storage_paths():
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    REQUESTS_CACHE = raw
+                    break
+            except Exception as exc:
+                logger.warning("Не удалось прочитать %s: %s", path, exc)
+
+    # 2. Выбираем первый путь, куда реально можно записывать
+    for path in _candidate_storage_paths():
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            test_payload = json.dumps(REQUESTS_CACHE, ensure_ascii=False, indent=2)
+            path.write_text(test_payload, encoding="utf-8")
+            REQUESTS_FILE = path
+            logger.info("Хранилище заявок готово: %s (загружено: %d)", path, len(REQUESTS_CACHE))
+            return
+        except Exception as exc:
+            logger.warning("Путь %s недоступен для записи: %s", path, exc)
+
+    REQUESTS_FILE = None
+    logger.warning("Запись на диск недоступна — заявки хранятся в оперативной памяти (RAM).")
+
+
+def save_requests() -> None:
+    if REQUESTS_FILE is None:
+        return
     try:
         REQUESTS_FILE.write_text(
-            json.dumps(items, ensure_ascii=False, indent=2),
+            json.dumps(REQUESTS_CACHE, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except Exception as exc:
@@ -141,40 +176,35 @@ def save_requests(items: list[dict]) -> None:
 
 
 def add_request(entry: dict) -> dict:
-    items = load_requests()
-    next_id = max((int(x.get("id", 0)) for x in items), default=0) + 1
-    entry["id"] = next_id
-    items.append(entry)
-    save_requests(items)
-    return entry
+    next_id = max((int(x.get("id", 0)) for x in REQUESTS_CACHE), default=0) + 1
+    record = dict(entry)
+    record["id"] = next_id
+    REQUESTS_CACHE.append(record)
+    save_requests()
+    return record
 
 
 def get_active_requests(user_id: int) -> list[dict]:
-    items = load_requests()
     if user_id == ADMIN_ID:
-        return [x for x in items if x.get("status") == "active"]
+        return [x for x in REQUESTS_CACHE if x.get("status") == "active"]
     return [
-        x for x in items
+        x for x in REQUESTS_CACHE
         if x.get("status") == "active" and int(x.get("user_id", 0)) == user_id
     ]
 
 
 def close_request_by_id(req_id: int, requester_id: int) -> bool:
-    items = load_requests()
-    changed = False
-    for item in items:
+    for item in REQUESTS_CACHE:
         if int(item.get("id", 0)) == req_id and item.get("status") == "active":
             if requester_id == ADMIN_ID or int(item.get("user_id", 0)) == requester_id:
                 item["status"] = "closed"
                 item["closed_at"] = datetime.now().strftime("%d.%m.%Y %H:%M")
-                changed = True
-                break
-    if changed:
-        save_requests(items)
-    return changed
+                save_requests()
+                return True
+    return False
 
 
-# ==================== УДАЛЕНИЕ СООБЩЕНИЙ ====================
+# ==================== УДАЛЕНИЕ И РЕДАКТИРОВАНИЕ СООБЩЕНИЙ ====================
 async def safe_delete(bot: Bot, chat_id: int, message_id: int | None) -> None:
     """Безопасно удаляет сообщение (игнорирует ошибки, если старше 48 часов или уже удалено)."""
     if not message_id:
@@ -185,6 +215,21 @@ async def safe_delete(bot: Bot, chat_id: int, message_id: int | None) -> None:
         pass
     except Exception as exc:
         logger.debug("Не удалось удалить сообщение %s: %s", message_id, exc)
+
+
+async def safe_edit_text(
+    message: Message,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> Message:
+    """Редактирует сообщение; если не удалось (устарело/не изменилось) — отправляет новое."""
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+        return message
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return message
+        return await message.answer(text, reply_markup=reply_markup)
 
 
 async def cleanup_tracked(bot: Bot, chat_id: int, state: FSMContext) -> None:
@@ -362,8 +407,8 @@ async def cmd_active(message: Message, state: FSMContext, bot: Bot) -> None:
 @router.callback_query(F.data == "active_list")
 async def cb_active_list(callback: CallbackQuery, state: FSMContext) -> None:
     text, kb = format_active_list(callback.from_user.id)
-    await callback.message.edit_text(text, reply_markup=kb)
-    await track_message(state, callback.message.message_id)
+    msg = await safe_edit_text(callback.message, text, reply_markup=kb)
+    await track_message(state, msg.message_id)
     await callback.answer()
 
 
@@ -382,8 +427,8 @@ async def cb_close_request(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer("Заявка уже закрыта или недоступна", show_alert=True)
 
     text, kb = format_active_list(callback.from_user.id)
-    await callback.message.edit_text(text, reply_markup=kb)
-    await track_message(state, callback.message.message_id)
+    msg = await safe_edit_text(callback.message, text, reply_markup=kb)
+    await track_message(state, msg.message_id)
 
 
 @router.callback_query(F.data == "restart")
@@ -401,8 +446,8 @@ async def cb_restart(callback: CallbackQuery, state: FSMContext, bot: Bot) -> No
 @router.callback_query(F.data == "back:bat")
 async def cb_back_battery(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(BuyoutForm.choosing_battery)
-    await callback.message.edit_text(welcome_text(), reply_markup=battery_kb())
-    await track_message(state, callback.message.message_id)
+    msg = await safe_edit_text(callback.message, welcome_text(), reply_markup=battery_kb())
+    await track_message(state, msg.message_id)
     await callback.answer()
 
 
@@ -421,14 +466,15 @@ async def cb_select_battery(callback: CallbackQuery, state: FSMContext) -> None:
     )
     await state.set_state(BuyoutForm.choosing_tariff)
 
-    await callback.message.edit_text(
+    msg = await safe_edit_text(
+        callback.message,
         f"🚲 Модель: <b>{BIKE_MODEL} (выкуп)</b>\n"
         f"🔋 Аккумулятор: <b>{bat_label}</b>\n"
         f"{BILLING_NOTE}\n\n"
         "Выберите удобный тариф выкупа:",
         reply_markup=tariff_kb(bat_key),
     )
-    await track_message(state, callback.message.message_id)
+    await track_message(state, msg.message_id)
     await callback.answer()
 
 
@@ -458,7 +504,8 @@ async def cb_select_tariff(callback: CallbackQuery, state: FSMContext) -> None:
 
     if tariff["is_custom"]:
         await state.set_state(BuyoutForm.entering_custom_note)
-        await callback.message.edit_text(
+        msg = await safe_edit_text(
+            callback.message,
             f"🚲 Модель: <b>{BIKE_MODEL} (выкуп)</b>\n"
             f"🔋 Аккумулятор: <b>{bat_label}</b>\n"
             f"🤝 Тариф: <b>{tariff['title']}</b>\n"
@@ -467,23 +514,24 @@ async def cb_select_tariff(callback: CallbackQuery, state: FSMContext) -> None:
             "либо нажмите кнопку «Пропустить»:",
             reply_markup=custom_note_kb(bat_key),
         )
-        await track_message(state, callback.message.message_id)
+        await track_message(state, msg.message_id)
         await callback.answer()
         return
 
     await state.set_state(BuyoutForm.entering_phone)
-    await callback.message.edit_text(
+    msg = await safe_edit_text(
+        callback.message,
         f"🚲 Модель: <b>{BIKE_MODEL} (выкуп)</b>\n"
         f"🔋 Аккумулятор: <b>{bat_label}</b>\n"
         f"💳 Тариф: <b>{tariff['title']}</b>\n"
-        f"{BILLING_NOTE}"
+        f"{BILLING_NOTE}",
     )
     prompt_msg = await callback.message.answer(
         "Остался последний шаг — нажмите кнопку ниже, чтобы отправить номер телефона, "
         "или напишите его вручную в чат:",
         reply_markup=phone_kb(),
     )
-    await track_message(state, callback.message.message_id, prompt_msg.message_id)
+    await track_message(state, msg.message_id, prompt_msg.message_id)
     await callback.answer()
 
 
@@ -496,17 +544,18 @@ async def cb_skip_custom_note(callback: CallbackQuery, state: FSMContext) -> Non
     await state.update_data(custom_note="")
     await state.set_state(BuyoutForm.entering_phone)
 
-    await callback.message.edit_text(
+    msg = await safe_edit_text(
+        callback.message,
         f"🚲 Модель: <b>{BIKE_MODEL} (выкуп)</b>\n"
         f"🔋 Аккумулятор: <b>{bat_label}</b>\n"
         f"🤝 Тариф: <b>{tariff_title}</b>\n"
-        f"{BILLING_NOTE}"
+        f"{BILLING_NOTE}",
     )
     prompt_msg = await callback.message.answer(
         "Нажмите кнопку ниже, чтобы отправить номер телефона, или напишите его вручную в чат:",
         reply_markup=phone_kb(),
     )
-    await track_message(state, callback.message.message_id, prompt_msg.message_id)
+    await track_message(state, msg.message_id, prompt_msg.message_id)
     await callback.answer()
 
 
@@ -644,13 +693,15 @@ async def msg_receive_phone(message: Message, state: FSMContext, bot: Bot) -> No
 
 async def setup_bot_commands(bot: Bot) -> None:
     """Автоматически регистрирует команды в синей кнопке Меню Telegram."""
+    commands = [
+        BotCommand(command="start", description="Выбрать АКБ и оформить выкуп"),
+        BotCommand(command="active", description="Активные заявки"),
+    ]
     try:
-        await bot.set_my_commands(
-            [
-                BotCommand(command="start", description="Выбрать АКБ и оформить выкуп"),
-                BotCommand(command="active", description="Активные заявки"),
-            ]
-        )
+        await bot.set_my_commands(commands, scope=BotCommandScopeDefault())
+        await bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
+        await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        logger.info("Команды синего меню успешно установлены.")
     except Exception as exc:
         logger.warning("Не удалось установить команды меню: %s", exc)
 
@@ -661,6 +712,8 @@ async def main() -> None:
             "Не указан BOT_TOKEN! Задайте переменную окружения BOT_TOKEN на хостинге "
             "(или впишите токен в bot.py)."
         )
+
+    init_storage()
 
     bot = Bot(
         token=BOT_TOKEN,
