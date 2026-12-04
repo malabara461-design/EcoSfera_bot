@@ -21,8 +21,8 @@ from aiogram.types import (
 )
 
 # ==================== НАСТРОЙКИ ====================
-# Вставьте новый токен от @BotFather вместо текста в кавычках
-# (либо задайте переменную окружения BOT_TOKEN в настройках хостинга)
+# Токен автоматически берется из переменной окружения BOT_TOKEN на хостинге
+# (или можно вписать вручную вместо заглушки ниже)
 BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬТЕ_СЮДА_НОВЫЙ_ТОКЕН").strip()
 
 # Ваш Telegram ID (куда будут приходить заявки от клиентов)
@@ -30,28 +30,66 @@ ADMIN_ID = 1442356114
 
 BIKE_MODEL = "U2 Pro"
 
-# Показывать ли итоговую сумму?
-# False — итоговая сумма вообще не пишется (указывается только ставка/нед и срок)
-# True  — итоговая сумма считается по календарным неделям (52 недели в году)
-SHOW_TOTAL = False
-
-# Варианты АКБ и доплата к еженедельному платежу (в рублях)
 BATTERIES = {
-    "30ah": {"label": "30Ah", "extra_weekly": 0},
-    "45ah": {"label": "45Ah", "extra_weekly": 500},
+    "30ah": "30Ah",
+    "45ah": "45Ah",
 }
 
-# Базовые тарифы (для АКБ 30Ah); для 45Ah автоматически добавляется +500 ₽/нед
-TARIFFS = {
-    "6000_6m": {
-        "base_weekly": 6000,
-        "months": 6,
-        "period_label": "6 месяцев",
+# Индивидуальные тарифные сетки для каждой емкости АКБ
+TARIFFS_BY_BATTERY = {
+    "30ah": {
+        "5500_7m": {
+            "button": "💳 5 500 ₽/нед — 7 месяцев",
+            "title": "5 500 ₽/неделя (в течение 7 месяцев)",
+            "is_custom": False,
+        },
+        "6000_6m": {
+            "button": "💳 6 000 ₽/нед — 6 месяцев",
+            "title": "6 000 ₽/неделя (в течение 6 месяцев)",
+            "is_custom": False,
+        },
+        "7000_5m": {
+            "button": "💳 7 000 ₽/нед — 5 месяцев",
+            "title": "7 000 ₽/неделя (в течение 5 месяцев)",
+            "is_custom": False,
+        },
+        "8000_4m": {
+            "button": "💳 8 000 ₽/нед — 4 месяца",
+            "title": "8 000 ₽/неделя (в течение 4 месяцев)",
+            "is_custom": False,
+        },
+        "custom": {
+            "button": "🤝 Индивидуальное предложение",
+            "title": "Индивидуальное предложение",
+            "is_custom": True,
+        },
     },
-    "8000_4m": {
-        "base_weekly": 8000,
-        "months": 4,
-        "period_label": "4 месяца",
+    "45ah": {
+        "6000_8m": {
+            "button": "💳 6 000 ₽/нед — 8 месяцев",
+            "title": "6 000 ₽/неделя (в течение 8 месяцев)",
+            "is_custom": False,
+        },
+        "6500_7m": {
+            "button": "💳 6 500 ₽/нед — 7 месяцев",
+            "title": "6 500 ₽/неделя (в течение 7 месяцев)",
+            "is_custom": False,
+        },
+        "7500_6m": {
+            "button": "💳 7 500 ₽/нед — 6 месяцев",
+            "title": "7 500 ₽/неделя (в течение 6 месяцев)",
+            "is_custom": False,
+        },
+        "8500_5m": {
+            "button": "💳 8 500 ₽/нед — 5 месяцев",
+            "title": "8 500 ₽/неделя (в течение 5 месяцев)",
+            "is_custom": False,
+        },
+        "custom": {
+            "button": "🤝 Индивидуальное предложение",
+            "title": "Индивидуальное предложение",
+            "is_custom": True,
+        },
     },
 }
 # ===================================================
@@ -67,67 +105,43 @@ router = Router()
 class BuyoutForm(StatesGroup):
     choosing_battery = State()
     choosing_tariff = State()
+    entering_custom_note = State()
     entering_phone = State()
 
 
-def format_rub(amount: int) -> str:
-    return f"{amount:,}".replace(",", " ") + " ₽"
-
-
-def calendar_weeks(months: int) -> int:
-    # Точное количество календарных недель исходя из 52 недель в году
-    return round((months * 52) / 12)
-
-
-def calc_tariff(bat_key: str, tar_key: str) -> dict:
-    battery = BATTERIES[bat_key]
-    tariff = TARIFFS[tar_key]
-    extra_weekly = battery["extra_weekly"]
-    weekly = tariff["base_weekly"] + extra_weekly
-    months = tariff["months"]
-    weeks = calendar_weeks(months)
-    total = weekly * weeks
-    period_label = tariff["period_label"]
-    return {
-        "battery_label": battery["label"],
-        "extra_weekly": extra_weekly,
-        "weekly": weekly,
-        "months": months,
-        "weeks": weeks,
-        "period_label": period_label,
-        "total": total,
-        "button_text": f"💳 {format_rub(weekly)}/нед — {period_label}",
-        "title": f"{format_rub(weekly)}/неделя на {period_label}",
-    }
-
-
 def battery_kb() -> InlineKeyboardMarkup:
-    rows = []
-    for key, info in BATTERIES.items():
-        extra = info["extra_weekly"]
-        suffix = f" (+{format_rub(extra)}/нед)" if extra > 0 else ""
-        rows.append(
-            [InlineKeyboardButton(text=f"🔋 АКБ {info['label']}{suffix}", callback_data=f"bat:{key}")]
-        )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"🔋 АКБ {label}", callback_data=f"bat:{key}")]
+            for key, label in BATTERIES.items()
+        ]
+    )
 
 
 def tariff_kb(bat_key: str) -> InlineKeyboardMarkup:
-    rows = []
-    for tar_key in TARIFFS:
-        details = calc_tariff(bat_key, tar_key)
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=details["button_text"],
-                    callback_data=f"tar:{bat_key}:{tar_key}",
-                )
-            ]
-        )
+    tariffs = TARIFFS_BY_BATTERY[bat_key]
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=info["button"],
+                callback_data=f"tar:{bat_key}:{tar_key}",
+            )
+        ]
+        for tar_key, info in tariffs.items()
+    ]
     rows.append(
         [InlineKeyboardButton(text="⬅️ Назад к выбору АКБ", callback_data="back:bat")]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def custom_note_kb(bat_key: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⏭ Пропустить и указать телефон", callback_data="custom:skip")],
+            [InlineKeyboardButton(text="⬅️ Назад к выбору тарифа", callback_data=f"bat:{bat_key}")],
+        ]
+    )
 
 
 def phone_kb() -> ReplyKeyboardMarkup:
@@ -150,18 +164,10 @@ def restart_kb() -> InlineKeyboardMarkup:
 
 
 def welcome_text() -> str:
-    extra_45 = BATTERIES["45ah"]["extra_weekly"]
     return (
         f"⚡ <b>Выкуп электровелосипеда {BIKE_MODEL}</b>\n\n"
-        "Оформите заявку за 30 секунд — выберите емкость аккумулятора:\n\n"
-        f"⚠️ <i>Обратите внимание: с АКБ 45Ah цена дороже на {format_rub(extra_45)} в неделю.</i>"
+        "Оформите заявку за 30 секунд — выберите емкость аккумулятора:"
     )
-
-
-def format_total_line(weeks: int, total_sum: int) -> str:
-    if not SHOW_TOTAL:
-        return ""
-    return f"\n💰 <b>Итого (~{weeks} календарных нед):</b> {format_rub(total_sum)}"
 
 
 @router.message(CommandStart())
@@ -189,28 +195,21 @@ async def cb_back_battery(callback: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(F.data.startswith("bat:"))
 async def cb_select_battery(callback: CallbackQuery, state: FSMContext) -> None:
     bat_key = callback.data.split(":", 1)[1]
-    if bat_key not in BATTERIES:
+    if bat_key not in BATTERIES or bat_key not in TARIFFS_BY_BATTERY:
         await callback.answer("Неизвестный вариант АКБ", show_alert=True)
         return
 
-    battery = BATTERIES[bat_key]
+    bat_label = BATTERIES[bat_key]
     await state.update_data(
         battery_key=bat_key,
-        battery_label=battery["label"],
-        extra_weekly=battery["extra_weekly"],
+        battery_label=bat_label,
+        custom_note="",
     )
     await state.set_state(BuyoutForm.choosing_tariff)
 
-    extra_note = ""
-    if battery["extra_weekly"] > 0:
-        extra_note = (
-            f"\n⚠️ <i>Цены ниже указаны с учетом доплаты +{format_rub(battery['extra_weekly'])}/нед за АКБ {battery['label']}.</i>\n"
-        )
-
     await callback.message.edit_text(
         f"🚲 Модель: <b>{BIKE_MODEL} (выкуп)</b>\n"
-        f"🔋 Аккумулятор: <b>{battery['label']}</b>"
-        f"{extra_note}\n"
+        f"🔋 Аккумулятор: <b>{bat_label}</b>\n\n"
         "Выберите удобный тариф выкупа:",
         reply_markup=tariff_kb(bat_key),
     )
@@ -225,37 +224,40 @@ async def cb_select_tariff(callback: CallbackQuery, state: FSMContext) -> None:
         return
 
     _, bat_key, tar_key = parts
-    if bat_key not in BATTERIES or tar_key not in TARIFFS:
+    if bat_key not in TARIFFS_BY_BATTERY or tar_key not in TARIFFS_BY_BATTERY[bat_key]:
         await callback.answer("Неизвестный тариф", show_alert=True)
         return
 
-    details = calc_tariff(bat_key, tar_key)
+    bat_label = BATTERIES[bat_key]
+    tariff = TARIFFS_BY_BATTERY[bat_key][tar_key]
 
     await state.update_data(
         battery_key=bat_key,
-        battery_label=details["battery_label"],
-        extra_weekly=details["extra_weekly"],
+        battery_label=bat_label,
         tariff_key=tar_key,
-        tariff_title=details["title"],
-        weekly=details["weekly"],
-        months=details["months"],
-        weeks=details["weeks"],
-        total_sum=details["total"],
+        tariff_title=tariff["title"],
+        is_custom=tariff["is_custom"],
+        custom_note="",
     )
+
+    if tariff["is_custom"]:
+        await state.set_state(BuyoutForm.entering_custom_note)
+        await callback.message.edit_text(
+            f"🚲 Модель: <b>{BIKE_MODEL} (выкуп)</b>\n"
+            f"🔋 Аккумулятор: <b>{bat_label}</b>\n"
+            f"🤝 Тариф: <b>{tariff['title']}</b>\n\n"
+            "Напишите в чат ваши пожелания по условиям (например, удобный платеж или срок), "
+            "либо нажмите кнопку «Пропустить»:",
+            reply_markup=custom_note_kb(bat_key),
+        )
+        await callback.answer()
+        return
+
     await state.set_state(BuyoutForm.entering_phone)
-
-    extra_line = (
-        f" (включая +{format_rub(details['extra_weekly'])}/нед за АКБ {details['battery_label']})"
-        if details["extra_weekly"] > 0
-        else ""
-    )
-    total_line = format_total_line(details["weeks"], details["total"])
-
     await callback.message.edit_text(
         f"🚲 Модель: <b>{BIKE_MODEL} (выкуп)</b>\n"
-        f"🔋 Аккумулятор: <b>{details['battery_label']}</b>\n"
-        f"💳 Тариф: <b>{details['title']}</b>{extra_line}"
-        f"{total_line}"
+        f"🔋 Аккумулятор: <b>{bat_label}</b>\n"
+        f"💳 Тариф: <b>{tariff['title']}</b>"
     )
     await callback.message.answer(
         "Остался последний шаг — нажмите кнопку ниже, чтобы отправить номер телефона, "
@@ -263,6 +265,46 @@ async def cb_select_tariff(callback: CallbackQuery, state: FSMContext) -> None:
         reply_markup=phone_kb(),
     )
     await callback.answer()
+
+
+@router.callback_query(BuyoutForm.entering_custom_note, F.data == "custom:skip")
+async def cb_skip_custom_note(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    bat_label = data.get("battery_label", "—")
+    tariff_title = data.get("tariff_title", "Индивидуальное предложение")
+
+    await state.update_data(custom_note="")
+    await state.set_state(BuyoutForm.entering_phone)
+
+    await callback.message.edit_text(
+        f"🚲 Модель: <b>{BIKE_MODEL} (выкуп)</b>\n"
+        f"🔋 Аккумулятор: <b>{bat_label}</b>\n"
+        f"🤝 Тариф: <b>{tariff_title}</b>"
+    )
+    await callback.message.answer(
+        "Нажмите кнопку ниже, чтобы отправить номер телефона, или напишите его вручную в чат:",
+        reply_markup=phone_kb(),
+    )
+    await callback.answer()
+
+
+@router.message(BuyoutForm.entering_custom_note)
+async def msg_receive_custom_note(message: Message, state: FSMContext) -> None:
+    if not message.text or not message.text.strip():
+        await message.answer(
+            "Пожалуйста, напишите ваши пожелания текстом или нажмите кнопку «Пропустить» выше."
+        )
+        return
+
+    note = message.text.strip()[:500]
+    await state.update_data(custom_note=note)
+    await state.set_state(BuyoutForm.entering_phone)
+
+    await message.answer(
+        "Пожелание записали! Остался последний шаг — нажмите кнопку ниже, "
+        "чтобы отправить номер телефона, или напишите его вручную в чат:",
+        reply_markup=phone_kb(),
+    )
 
 
 @router.message(F.text == "❌ Отмена")
@@ -301,20 +343,21 @@ async def msg_receive_phone(message: Message, state: FSMContext, bot: Bot) -> No
     safe_phone = html.escape(phone)
     safe_bat = html.escape(str(data.get("battery_label", "—")))
     safe_tariff = html.escape(str(data.get("tariff_title", "—")))
-    extra_weekly = int(data.get("extra_weekly", 0))
-    total_sum = int(data.get("total_sum", 0))
-    weeks = int(data.get("weeks", 0))
+    custom_note = str(data.get("custom_note", "")).strip()
     now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
 
-    extra_note = f" (+{format_rub(extra_weekly)}/нед)" if extra_weekly > 0 else ""
-    total_line = format_total_line(weeks, total_sum)
+    note_line = (
+        f"\n📝 <b>Пожелание:</b> {html.escape(custom_note)}"
+        if custom_note
+        else ""
+    )
 
     admin_text = (
         f"🔥 <b>Новая заявка на выкуп {BIKE_MODEL}!</b>\n\n"
         f"🚲 <b>Модель:</b> {BIKE_MODEL}\n"
-        f"🔋 <b>АКБ:</b> {safe_bat}{extra_note}\n"
+        f"🔋 <b>АКБ:</b> {safe_bat}\n"
         f"💳 <b>Тариф:</b> {safe_tariff}"
-        f"{total_line}\n\n"
+        f"{note_line}\n\n"
         f"📞 <b>Телефон:</b> <code>{safe_phone}</code>\n"
         f"👤 <b>Клиент:</b> {safe_name} ({safe_username})\n"
         f"🔗 <a href=\"tg://user?id={user.id}\">Написать клиенту в Telegram</a>\n"
@@ -329,7 +372,7 @@ async def msg_receive_phone(message: Message, state: FSMContext, bot: Bot) -> No
     await state.clear()
     await message.answer(
         "✅ <b>Заявка принята!</b>\n\n"
-        f"Вы выбрали <b>{BIKE_MODEL}</b> с АКБ <b>{safe_bat}</b> по тарифу <b>{safe_tariff}</b>.\n"
+        f"Вы выбрали <b>{BIKE_MODEL}</b> с АКБ <b>{safe_bat}</b> — <b>{safe_tariff}</b>.\n"
         "Мы скоро свяжемся с вами по указанному номеру.",
         reply_markup=ReplyKeyboardRemove(),
     )
@@ -342,8 +385,8 @@ async def msg_receive_phone(message: Message, state: FSMContext, bot: Bot) -> No
 async def main() -> None:
     if not BOT_TOKEN or BOT_TOKEN == "ВСТАВЬТЕ_СЮДА_НОВЫЙ_ТОКЕН":
         raise RuntimeError(
-            "Не указан BOT_TOKEN! Откройте bot.py и вставьте ваш новый токен от @BotFather "
-            "(или задайте переменную окружения BOT_TOKEN на хостинге)."
+            "Не указан BOT_TOKEN! Задайте переменную окружения BOT_TOKEN на хостинге "
+            "(или впишите токен в bot.py)."
         )
 
     bot = Bot(
