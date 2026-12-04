@@ -1,16 +1,20 @@
 import asyncio
 import html
+import json
 import logging
 import os
 from datetime import datetime
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BotCommand,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -31,6 +35,9 @@ ADMIN_ID = 1442356114
 BIKE_MODEL = "U2 Pro"
 
 BILLING_NOTE = "📅 <i>Расчет идет по календарным неделям.</i>"
+
+# Файл для хранения активных заявок (на постоянном диске контейнера)
+REQUESTS_FILE = Path("active_requests.json")
 
 BATTERIES = {
     "30ah": "30Ah",
@@ -111,11 +118,106 @@ class BuyoutForm(StatesGroup):
     entering_phone = State()
 
 
+# ==================== ХРАНИЛИЩЕ ЗАЯВОК ====================
+def load_requests() -> list[dict]:
+    if not REQUESTS_FILE.exists():
+        return []
+    try:
+        data = json.loads(REQUESTS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception as exc:
+        logger.error("Ошибка чтения %s: %s", REQUESTS_FILE, exc)
+        return []
+
+
+def save_requests(items: list[dict]) -> None:
+    try:
+        REQUESTS_FILE.write_text(
+            json.dumps(items, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        logger.error("Ошибка записи %s: %s", REQUESTS_FILE, exc)
+
+
+def add_request(entry: dict) -> dict:
+    items = load_requests()
+    next_id = max((int(x.get("id", 0)) for x in items), default=0) + 1
+    entry["id"] = next_id
+    items.append(entry)
+    save_requests(items)
+    return entry
+
+
+def get_active_requests(user_id: int) -> list[dict]:
+    items = load_requests()
+    if user_id == ADMIN_ID:
+        return [x for x in items if x.get("status") == "active"]
+    return [
+        x for x in items
+        if x.get("status") == "active" and int(x.get("user_id", 0)) == user_id
+    ]
+
+
+def close_request_by_id(req_id: int, requester_id: int) -> bool:
+    items = load_requests()
+    changed = False
+    for item in items:
+        if int(item.get("id", 0)) == req_id and item.get("status") == "active":
+            if requester_id == ADMIN_ID or int(item.get("user_id", 0)) == requester_id:
+                item["status"] = "closed"
+                item["closed_at"] = datetime.now().strftime("%d.%m.%Y %H:%M")
+                changed = True
+                break
+    if changed:
+        save_requests(items)
+    return changed
+
+
+# ==================== УДАЛЕНИЕ СООБЩЕНИЙ ====================
+async def safe_delete(bot: Bot, chat_id: int, message_id: int | None) -> None:
+    """Безопасно удаляет сообщение (игнорирует ошибки, если старше 48 часов или уже удалено)."""
+    if not message_id:
+        return
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except TelegramBadRequest:
+        pass
+    except Exception as exc:
+        logger.debug("Не удалось удалить сообщение %s: %s", message_id, exc)
+
+
+async def cleanup_tracked(bot: Bot, chat_id: int, state: FSMContext) -> None:
+    """Удаляет все запомненные ранее сообщения текущей сессии."""
+    data = await state.get_data()
+    msg_ids = data.get("cleanup_ids", [])
+    seen = set()
+    for mid in msg_ids:
+        if isinstance(mid, int) and mid not in seen:
+            seen.add(mid)
+            await safe_delete(bot, chat_id, mid)
+    await state.update_data(cleanup_ids=[])
+
+
+async def track_message(state: FSMContext, *message_ids: int | None) -> None:
+    """Добавляет ID сообщений в список на автоудаление."""
+    data = await state.get_data()
+    msg_ids = list(data.get("cleanup_ids", []))
+    for mid in message_ids:
+        if isinstance(mid, int) and mid not in msg_ids:
+            msg_ids.append(mid)
+    await state.update_data(cleanup_ids=msg_ids)
+
+
+# ==================== КЛАВИАТУРЫ ====================
 def battery_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=f"🔋 АКБ {label}", callback_data=f"bat:{key}")]
             for key, label in BATTERIES.items()
+        ]
+        + [
+            [InlineKeyboardButton(text="📋 Активные заявки", callback_data="active_list")]
         ]
     )
 
@@ -160,9 +262,23 @@ def phone_kb() -> ReplyKeyboardMarkup:
 def restart_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🔄 Оформить еще одну заявку", callback_data="restart")]
+            [InlineKeyboardButton(text="📋 Активные заявки", callback_data="active_list")],
+            [InlineKeyboardButton(text="🔄 Оформить еще одну заявку", callback_data="restart")],
         ]
     )
+
+
+def active_requests_kb(items: list[dict], is_admin: bool) -> InlineKeyboardMarkup:
+    rows = []
+    for item in items[-10:]:
+        req_id = item.get("id")
+        if is_admin:
+            btn_text = f"✅ Закрыть №{req_id} ({item.get('battery', '')} / {item.get('phone', '')})"
+        else:
+            btn_text = f"❌ Отменить заявку №{req_id}"
+        rows.append([InlineKeyboardButton(text=btn_text, callback_data=f"close_req:{req_id}")])
+    rows.append([InlineKeyboardButton(text="⬅️ В главное меню", callback_data="restart")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def welcome_text() -> str:
@@ -172,18 +288,113 @@ def welcome_text() -> str:
     )
 
 
+def format_active_list(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    is_admin = user_id == ADMIN_ID
+    items = get_active_requests(user_id)
+    if not items:
+        text = (
+            "📋 <b>Активные заявки</b>\n\n"
+            "Сейчас активных заявок нет."
+        )
+        return text, active_requests_kb([], is_admin)
+
+    header = (
+        f"📋 <b>Активные заявки клиентов ({len(items)}):</b>\n\n"
+        if is_admin
+        else f"📋 <b>Ваши активные заявки ({len(items)}):</b>\n\n"
+    )
+    blocks = []
+    for item in items[-10:]:
+        req_id = item.get("id")
+        bat = html.escape(str(item.get("battery", "—")))
+        tariff = html.escape(str(item.get("tariff", "—")))
+        created = html.escape(str(item.get("created_at", "—")))
+        note = str(item.get("custom_note", "")).strip()
+        note_str = f"\n   📝 Пожелание: {html.escape(note)}" if note else ""
+
+        if is_admin:
+            name = html.escape(str(item.get("user_name", "Без имени")))
+            username = html.escape(str(item.get("username", "без username")))
+            phone = html.escape(str(item.get("phone", "—")))
+            uid = item.get("user_id")
+            blocks.append(
+                f"🔹 <b>Заявка №{req_id}</b> ({created})\n"
+                f"   🚲 {BIKE_MODEL} | 🔋 {bat}\n"
+                f"   💳 {tariff}{note_str}\n"
+                f"   📞 <code>{phone}</code> — <a href=\"tg://user?id={uid}\">{name}</a> ({username})"
+            )
+        else:
+            phone = html.escape(str(item.get("phone", "—")))
+            blocks.append(
+                f"🔹 <b>Заявка №{req_id}</b> от {created}\n"
+                f"   🚲 {BIKE_MODEL} | 🔋 {bat}\n"
+                f"   💳 {tariff}{note_str}\n"
+                f"   📞 Телефон: <code>{phone}</code>\n"
+                f"   ⏳ Статус: <i>в обработке</i>"
+            )
+
+    return header + "\n\n".join(blocks), active_requests_kb(items, is_admin)
+
+
+# ==================== ОБРАБОТЧИКИ ====================
 @router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext) -> None:
+async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
+    chat_id = message.chat.id
+    await cleanup_tracked(bot, chat_id, state)
+    await safe_delete(bot, chat_id, message.message_id)
     await state.clear()
     await state.set_state(BuyoutForm.choosing_battery)
-    await message.answer(welcome_text(), reply_markup=battery_kb())
+    sent = await message.answer(welcome_text(), reply_markup=battery_kb())
+    await track_message(state, sent.message_id)
+
+
+@router.message(Command("active"))
+async def cmd_active(message: Message, state: FSMContext, bot: Bot) -> None:
+    chat_id = message.chat.id
+    await cleanup_tracked(bot, chat_id, state)
+    await safe_delete(bot, chat_id, message.message_id)
+    await state.clear()
+    text, kb = format_active_list(message.from_user.id)
+    sent = await message.answer(text, reply_markup=kb)
+    await track_message(state, sent.message_id)
+
+
+@router.callback_query(F.data == "active_list")
+async def cb_active_list(callback: CallbackQuery, state: FSMContext) -> None:
+    text, kb = format_active_list(callback.from_user.id)
+    await callback.message.edit_text(text, reply_markup=kb)
+    await track_message(state, callback.message.message_id)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("close_req:"))
+async def cb_close_request(callback: CallbackQuery, state: FSMContext) -> None:
+    raw_id = callback.data.split(":", 1)[1]
+    if not raw_id.isdigit():
+        await callback.answer("Некорректный номер заявки", show_alert=True)
+        return
+
+    req_id = int(raw_id)
+    ok = close_request_by_id(req_id, callback.from_user.id)
+    if ok:
+        await callback.answer(f"Заявка №{req_id} закрыта")
+    else:
+        await callback.answer("Заявка уже закрыта или недоступна", show_alert=True)
+
+    text, kb = format_active_list(callback.from_user.id)
+    await callback.message.edit_text(text, reply_markup=kb)
+    await track_message(state, callback.message.message_id)
 
 
 @router.callback_query(F.data == "restart")
-async def cb_restart(callback: CallbackQuery, state: FSMContext) -> None:
+async def cb_restart(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    chat_id = callback.message.chat.id
+    await cleanup_tracked(bot, chat_id, state)
+    await safe_delete(bot, chat_id, callback.message.message_id)
     await state.clear()
     await state.set_state(BuyoutForm.choosing_battery)
-    await callback.message.answer(welcome_text(), reply_markup=battery_kb())
+    sent = await callback.message.answer(welcome_text(), reply_markup=battery_kb())
+    await track_message(state, sent.message_id)
     await callback.answer()
 
 
@@ -191,6 +402,7 @@ async def cb_restart(callback: CallbackQuery, state: FSMContext) -> None:
 async def cb_back_battery(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(BuyoutForm.choosing_battery)
     await callback.message.edit_text(welcome_text(), reply_markup=battery_kb())
+    await track_message(state, callback.message.message_id)
     await callback.answer()
 
 
@@ -216,6 +428,7 @@ async def cb_select_battery(callback: CallbackQuery, state: FSMContext) -> None:
         "Выберите удобный тариф выкупа:",
         reply_markup=tariff_kb(bat_key),
     )
+    await track_message(state, callback.message.message_id)
     await callback.answer()
 
 
@@ -254,6 +467,7 @@ async def cb_select_tariff(callback: CallbackQuery, state: FSMContext) -> None:
             "либо нажмите кнопку «Пропустить»:",
             reply_markup=custom_note_kb(bat_key),
         )
+        await track_message(state, callback.message.message_id)
         await callback.answer()
         return
 
@@ -264,11 +478,12 @@ async def cb_select_tariff(callback: CallbackQuery, state: FSMContext) -> None:
         f"💳 Тариф: <b>{tariff['title']}</b>\n"
         f"{BILLING_NOTE}"
     )
-    await callback.message.answer(
+    prompt_msg = await callback.message.answer(
         "Остался последний шаг — нажмите кнопку ниже, чтобы отправить номер телефона, "
         "или напишите его вручную в чат:",
         reply_markup=phone_kb(),
     )
+    await track_message(state, callback.message.message_id, prompt_msg.message_id)
     await callback.answer()
 
 
@@ -287,41 +502,52 @@ async def cb_skip_custom_note(callback: CallbackQuery, state: FSMContext) -> Non
         f"🤝 Тариф: <b>{tariff_title}</b>\n"
         f"{BILLING_NOTE}"
     )
-    await callback.message.answer(
+    prompt_msg = await callback.message.answer(
         "Нажмите кнопку ниже, чтобы отправить номер телефона, или напишите его вручную в чат:",
         reply_markup=phone_kb(),
     )
+    await track_message(state, callback.message.message_id, prompt_msg.message_id)
     await callback.answer()
 
 
 @router.message(BuyoutForm.entering_custom_note)
-async def msg_receive_custom_note(message: Message, state: FSMContext) -> None:
+async def msg_receive_custom_note(message: Message, state: FSMContext, bot: Bot) -> None:
     if not message.text or not message.text.strip():
-        await message.answer(
+        warn = await message.answer(
             "Пожалуйста, напишите ваши пожелания текстом или нажмите кнопку «Пропустить» выше."
         )
+        await track_message(state, message.message_id, warn.message_id)
         return
 
     note = message.text.strip()[:500]
+    await safe_delete(bot, message.chat.id, message.message_id)
     await state.update_data(custom_note=note)
     await state.set_state(BuyoutForm.entering_phone)
 
-    await message.answer(
+    prompt_msg = await message.answer(
         "Пожелание записали! Остался последний шаг — нажмите кнопку ниже, "
         "чтобы отправить номер телефона, или напишите его вручную в чат:",
         reply_markup=phone_kb(),
     )
+    await track_message(state, prompt_msg.message_id)
 
 
 @router.message(F.text == "❌ Отмена")
-async def msg_cancel(message: Message, state: FSMContext) -> None:
+async def msg_cancel(message: Message, state: FSMContext, bot: Bot) -> None:
+    chat_id = message.chat.id
+    await cleanup_tracked(bot, chat_id, state)
+    await safe_delete(bot, chat_id, message.message_id)
     await state.clear()
-    await message.answer("Заявка отменена.", reply_markup=ReplyKeyboardRemove())
-    await cmd_start(message, state)
+    await state.set_state(BuyoutForm.choosing_battery)
+    cancel_notice = await message.answer("Заявка отменена.", reply_markup=ReplyKeyboardRemove())
+    await safe_delete(bot, chat_id, cancel_notice.message_id)
+    sent = await message.answer(welcome_text(), reply_markup=battery_kb())
+    await track_message(state, sent.message_id)
 
 
 @router.message(BuyoutForm.entering_phone)
 async def msg_receive_phone(message: Message, state: FSMContext, bot: Bot) -> None:
+    chat_id = message.chat.id
     if message.contact and message.contact.phone_number:
         phone = message.contact.phone_number.strip()
         if not phone.startswith("+"):
@@ -330,27 +556,49 @@ async def msg_receive_phone(message: Message, state: FSMContext, bot: Bot) -> No
         phone = message.text.strip()
         digits = "".join(ch for ch in phone if ch.isdigit())
         if len(digits) < 7:
-            await message.answer(
+            warn = await message.answer(
                 "Похоже, номер указан не полностью. "
                 "Введите корректный номер телефона или нажмите кнопку «📱 Отправить мой номер телефона»."
             )
+            await track_message(state, message.message_id, warn.message_id)
             return
     else:
-        await message.answer(
+        warn = await message.answer(
             "Пожалуйста, отправьте номер телефона кнопкой ниже или напишите его текстом."
         )
+        await track_message(state, message.message_id, warn.message_id)
         return
 
     data = await state.get_data()
     user = message.from_user
 
-    safe_name = html.escape(user.full_name or "Без имени")
-    safe_username = f"@{html.escape(user.username)}" if user.username else "без username"
-    safe_phone = html.escape(phone)
-    safe_bat = html.escape(str(data.get("battery_label", "—")))
-    safe_tariff = html.escape(str(data.get("tariff_title", "—")))
+    bat_raw = str(data.get("battery_label", "—"))
+    tariff_raw = str(data.get("tariff_title", "—"))
     custom_note = str(data.get("custom_note", "")).strip()
     now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
+    username_raw = f"@{user.username}" if user.username else "без username"
+
+    saved_req = add_request(
+        {
+            "user_id": user.id,
+            "user_name": user.full_name or "Без имени",
+            "username": username_raw,
+            "model": BIKE_MODEL,
+            "battery": bat_raw,
+            "tariff": tariff_raw,
+            "custom_note": custom_note,
+            "phone": phone,
+            "status": "active",
+            "created_at": now_str,
+        }
+    )
+    req_id = saved_req["id"]
+
+    safe_name = html.escape(user.full_name or "Без имени")
+    safe_username = html.escape(username_raw)
+    safe_phone = html.escape(phone)
+    safe_bat = html.escape(bat_raw)
+    safe_tariff = html.escape(tariff_raw)
 
     note_line = (
         f"\n📝 <b>Пожелание:</b> {html.escape(custom_note)}"
@@ -359,7 +607,7 @@ async def msg_receive_phone(message: Message, state: FSMContext, bot: Bot) -> No
     )
 
     admin_text = (
-        f"🔥 <b>Новая заявка на выкуп {BIKE_MODEL}!</b>\n\n"
+        f"🔥 <b>Новая заявка №{req_id} на выкуп {BIKE_MODEL}!</b>\n\n"
         f"🚲 <b>Модель:</b> {BIKE_MODEL}\n"
         f"🔋 <b>АКБ:</b> {safe_bat}\n"
         f"💳 <b>Тариф:</b> {safe_tariff}"
@@ -375,18 +623,36 @@ async def msg_receive_phone(message: Message, state: FSMContext, bot: Bot) -> No
     except Exception as exc:
         logger.error("Ошибка отправки уведомления админу (ADMIN_ID=%s): %s", ADMIN_ID, exc)
 
+    # Удаляем все промежуточные сообщения шагов и сообщение клиента с номером
+    await cleanup_tracked(bot, chat_id, state)
+    await safe_delete(bot, chat_id, message.message_id)
     await state.clear()
-    await message.answer(
-        "✅ <b>Заявка принята!</b>\n\n"
+
+    # Убираем обычную клавиатуру (ReplyKeyboard) временным сообщением и сразу удаляем его
+    rm_msg = await message.answer("⏳", reply_markup=ReplyKeyboardRemove())
+    await safe_delete(bot, chat_id, rm_msg.message_id)
+
+    final_msg = await message.answer(
+        f"✅ <b>Заявка №{req_id} принята!</b>\n\n"
         f"Вы выбрали <b>{BIKE_MODEL}</b> с АКБ <b>{safe_bat}</b> — <b>{safe_tariff}</b>.\n"
         f"{BILLING_NOTE}\n\n"
         "Мы скоро свяжемся с вами по указанному номеру.",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-    await message.answer(
-        "Если захотите оформить еще одну заявку, нажмите кнопку ниже:",
         reply_markup=restart_kb(),
     )
+    await track_message(state, final_msg.message_id)
+
+
+async def setup_bot_commands(bot: Bot) -> None:
+    """Автоматически регистрирует команды в синей кнопке Меню Telegram."""
+    try:
+        await bot.set_my_commands(
+            [
+                BotCommand(command="start", description="Выбрать АКБ и оформить выкуп"),
+                BotCommand(command="active", description="Активные заявки"),
+            ]
+        )
+    except Exception as exc:
+        logger.warning("Не удалось установить команды меню: %s", exc)
 
 
 async def main() -> None:
@@ -403,6 +669,7 @@ async def main() -> None:
     dp = Dispatcher()
     dp.include_router(router)
 
+    await setup_bot_commands(bot)
     logger.info("Бот выкупа %s запускается (ADMIN_ID=%s)...", BIKE_MODEL, ADMIN_ID)
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
