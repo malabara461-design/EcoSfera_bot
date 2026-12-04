@@ -9,7 +9,7 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -136,7 +136,6 @@ def init_storage() -> None:
     """Находит доступный для записи файл и загружает заявки в память."""
     global REQUESTS_FILE, REQUESTS_CACHE
 
-    # 1. Сначала пробуем прочитать уже существующий файл, если он есть
     for path in _candidate_storage_paths():
         if path.exists():
             try:
@@ -147,7 +146,6 @@ def init_storage() -> None:
             except Exception as exc:
                 logger.warning("Не удалось прочитать %s: %s", path, exc)
 
-    # 2. Выбираем первый путь, куда реально можно записывать
     for path in _candidate_storage_paths():
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -193,15 +191,52 @@ def get_active_requests(user_id: int) -> list[dict]:
     ]
 
 
-def close_request_by_id(req_id: int, requester_id: int) -> bool:
+def close_request_by_id(req_id: int, requester_id: int) -> dict | None:
+    """Закрывает активную заявку и возвращает ее данные (или None, если недоступна)."""
     for item in REQUESTS_CACHE:
         if int(item.get("id", 0)) == req_id and item.get("status") == "active":
             if requester_id == ADMIN_ID or int(item.get("user_id", 0)) == requester_id:
                 item["status"] = "closed"
                 item["closed_at"] = datetime.now().strftime("%d.%m.%Y %H:%M")
+                item["closed_by"] = "admin" if requester_id == ADMIN_ID else "client"
                 save_requests()
-                return True
-    return False
+                return dict(item)
+    return None
+
+
+# ==================== УВЕДОМЛЕНИЯ О ЗАКРЫТИИ ====================
+async def notify_client_closed(bot: Bot, item: dict) -> bool:
+    """Отправляет клиенту уведомление о том, что администратор закрыл его заявку."""
+    target_user_id = item.get("user_id")
+    if not isinstance(target_user_id, int) or target_user_id <= 0:
+        return False
+
+    req_id = item.get("id", "—")
+    model = html.escape(str(item.get("model", BIKE_MODEL)))
+    bat = html.escape(str(item.get("battery", "—")))
+    tariff = html.escape(str(item.get("tariff", "—")))
+
+    text = (
+        f"✅ <b>Ваша заявка №{req_id} закрыта администратором</b>\n\n"
+        f"🚲 <b>Модель:</b> {model}\n"
+        f"🔋 <b>АКБ:</b> {bat}\n"
+        f"💳 <b>Тариф:</b> {tariff}\n\n"
+        "Спасибо за обращение! Если захотите оформить новую заявку, нажмите кнопку ниже."
+    )
+
+    try:
+        await bot.send_message(
+            chat_id=target_user_id,
+            text=text,
+            reply_markup=restart_kb(),
+        )
+        return True
+    except (TelegramForbiddenError, TelegramBadRequest) as exc:
+        logger.warning("Не удалось уведомить клиента %s по заявке №%s: %s", target_user_id, req_id, exc)
+        return False
+    except Exception as exc:
+        logger.error("Ошибка уведомления клиента %s по заявке №%s: %s", target_user_id, req_id, exc)
+        return False
 
 
 # ==================== УДАЛЕНИЕ И РЕДАКТИРОВАНИЕ СООБЩЕНИЙ ====================
@@ -313,6 +348,14 @@ def restart_kb() -> InlineKeyboardMarkup:
     )
 
 
+def admin_card_kb(req_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"✅ Закрыть заявку №{req_id}", callback_data=f"close_card:{req_id}")]
+        ]
+    )
+
+
 def active_requests_kb(items: list[dict], is_admin: bool) -> InlineKeyboardMarkup:
     rows = []
     for item in items[-10:]:
@@ -413,22 +456,82 @@ async def cb_active_list(callback: CallbackQuery, state: FSMContext) -> None:
 
 
 @router.callback_query(F.data.startswith("close_req:"))
-async def cb_close_request(callback: CallbackQuery, state: FSMContext) -> None:
+async def cb_close_request(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     raw_id = callback.data.split(":", 1)[1]
     if not raw_id.isdigit():
         await callback.answer("Некорректный номер заявки", show_alert=True)
         return
 
     req_id = int(raw_id)
-    ok = close_request_by_id(req_id, callback.from_user.id)
-    if ok:
-        await callback.answer(f"Заявка №{req_id} закрыта")
-    else:
+    is_admin = callback.from_user.id == ADMIN_ID
+    closed_item = close_request_by_id(req_id, callback.from_user.id)
+
+    if not closed_item:
         await callback.answer("Заявка уже закрыта или недоступна", show_alert=True)
+    elif is_admin:
+        notified = await notify_client_closed(bot, closed_item)
+        if notified:
+            await callback.answer(f"Заявка №{req_id} закрыта, клиент уведомлен")
+        else:
+            await callback.answer(f"Заявка №{req_id} закрыта (не удалось отправить уведомление клиенту)", show_alert=True)
+    else:
+        await callback.answer(f"Заявка №{req_id} отменена")
+        try:
+            await bot.send_message(
+                chat_id=ADMIN_ID,
+                text=(
+                    f"ℹ️ <b>Клиент отменил заявку №{req_id}</b>\n"
+                    f"🔋 АКБ: {html.escape(str(closed_item.get('battery', '—')))} | "
+                    f"📞 <code>{html.escape(str(closed_item.get('phone', '—')))}</code>"
+                ),
+            )
+        except Exception as exc:
+            logger.warning("Не удалось уведомить админа об отмене №%s: %s", req_id, exc)
 
     text, kb = format_active_list(callback.from_user.id)
     msg = await safe_edit_text(callback.message, text, reply_markup=kb)
     await track_message(state, msg.message_id)
+
+
+@router.callback_query(F.data.startswith("close_card:"))
+async def cb_close_request_from_card(callback: CallbackQuery, bot: Bot) -> None:
+    """Закрытие заявки напрямую из карточки уведомления администратору."""
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+
+    raw_id = callback.data.split(":", 1)[1]
+    if not raw_id.isdigit():
+        await callback.answer("Некорректный номер заявки", show_alert=True)
+        return
+
+    req_id = int(raw_id)
+    closed_item = close_request_by_id(req_id, callback.from_user.id)
+
+    if not closed_item:
+        await callback.answer("Заявка уже закрыта", show_alert=True)
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
+        return
+
+    notified = await notify_client_closed(bot, closed_item)
+    status_line = (
+        "\n\n✅ <b>Статус: закрыта (клиент уведомлен)</b>"
+        if notified
+        else "\n\n✅ <b>Статус: закрыта (уведомление клиенту не доставлено)</b>"
+    )
+    current_html = callback.message.html_text or ""
+    try:
+        await callback.message.edit_text(current_html + status_line, reply_markup=None)
+    except TelegramBadRequest:
+        pass
+
+    if notified:
+        await callback.answer(f"Заявка №{req_id} закрыта, клиент уведомлен")
+    else:
+        await callback.answer(f"Заявка №{req_id} закрыта (клиент не получил уведомление)", show_alert=True)
 
 
 @router.callback_query(F.data == "restart")
@@ -668,7 +771,11 @@ async def msg_receive_phone(message: Message, state: FSMContext, bot: Bot) -> No
     )
 
     try:
-        await bot.send_message(chat_id=ADMIN_ID, text=admin_text)
+        await bot.send_message(
+            chat_id=ADMIN_ID,
+            text=admin_text,
+            reply_markup=admin_card_kb(req_id),
+        )
     except Exception as exc:
         logger.error("Ошибка отправки уведомления админу (ADMIN_ID=%s): %s", ADMIN_ID, exc)
 
