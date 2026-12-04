@@ -30,6 +30,8 @@ ADMIN_ID = 1442356114
 
 BIKE_MODEL = "U2 Pro"
 
+BILLING_NOTE = "📅 <i>Расчет идет по календарным неделям.</i>"
+
 BATTERIES = {
     "30ah": "30Ah",
     "45ah": "45Ah",
@@ -209,7 +211,8 @@ async def cb_select_battery(callback: CallbackQuery, state: FSMContext) -> None:
 
     await callback.message.edit_text(
         f"🚲 Модель: <b>{BIKE_MODEL} (выкуп)</b>\n"
-        f"🔋 Аккумулятор: <b>{bat_label}</b>\n\n"
+        f"🔋 Аккумулятор: <b>{bat_label}</b>\n"
+        f"{BILLING_NOTE}\n\n"
         "Выберите удобный тариф выкупа:",
         reply_markup=tariff_kb(bat_key),
     )
@@ -245,7 +248,8 @@ async def cb_select_tariff(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.message.edit_text(
             f"🚲 Модель: <b>{BIKE_MODEL} (выкуп)</b>\n"
             f"🔋 Аккумулятор: <b>{bat_label}</b>\n"
-            f"🤝 Тариф: <b>{tariff['title']}</b>\n\n"
+            f"🤝 Тариф: <b>{tariff['title']}</b>\n"
+            f"{BILLING_NOTE}\n\n"
             "Напишите в чат ваши пожелания по условиям (например, удобный платеж или срок), "
             "либо нажмите кнопку «Пропустить»:",
             reply_markup=custom_note_kb(bat_key),
@@ -257,7 +261,8 @@ async def cb_select_tariff(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.message.edit_text(
         f"🚲 Модель: <b>{BIKE_MODEL} (выкуп)</b>\n"
         f"🔋 Аккумулятор: <b>{bat_label}</b>\n"
-        f"💳 Тариф: <b>{tariff['title']}</b>"
+        f"💳 Тариф: <b>{tariff['title']}</b>\n"
+        f"{BILLING_NOTE}"
     )
     await callback.message.answer(
         "Остался последний шаг — нажмите кнопку ниже, чтобы отправить номер телефона, "
@@ -279,7 +284,8 @@ async def cb_skip_custom_note(callback: CallbackQuery, state: FSMContext) -> Non
     await callback.message.edit_text(
         f"🚲 Модель: <b>{BIKE_MODEL} (выкуп)</b>\n"
         f"🔋 Аккумулятор: <b>{bat_label}</b>\n"
-        f"🤝 Тариф: <b>{tariff_title}</b>"
+        f"🤝 Тариф: <b>{tariff_title}</b>\n"
+        f"{BILLING_NOTE}"
     )
     await callback.message.answer(
         "Нажмите кнопку ниже, чтобы отправить номер телефона, или напишите его вручную в чат:",
@@ -373,6 +379,7 @@ async def msg_receive_phone(message: Message, state: FSMContext, bot: Bot) -> No
     await message.answer(
         "✅ <b>Заявка принята!</b>\n\n"
         f"Вы выбрали <b>{BIKE_MODEL}</b> с АКБ <b>{safe_bat}</b> — <b>{safe_tariff}</b>.\n"
+        f"{BILLING_NOTE}\n\n"
         "Мы скоро свяжемся с вами по указанному номеру.",
         reply_markup=ReplyKeyboardRemove(),
     )
