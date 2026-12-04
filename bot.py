@@ -9,7 +9,7 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -118,47 +118,104 @@ class BuyoutForm(StatesGroup):
     entering_phone = State()
 
 
-# ==================== ХРАНИЛИЩЕ ЗАЯВОК (RAM + ДИСК) ====================
+class AdminForm(StatesGroup):
+    entering_stock_count = State()
+
+
+# ==================== ХРАНИЛИЩЕ ЗАЯВОК И СТАТУСА (RAM + ДИСК) ====================
 REQUESTS_CACHE: list[dict] = []
 REQUESTS_FILE: Path | None = None
 
+BOT_STATE: dict = {
+    "in_stock": True,
+    "stock_count": None,
+    "subscribers": [],
+}
+STATE_FILE: Path | None = None
 
-def _candidate_storage_paths() -> list[Path]:
+
+def _candidate_storage_paths(filename: str) -> list[Path]:
     base_dir = Path(__file__).resolve().parent
     return [
-        base_dir / "active_requests.json",
-        Path.cwd() / "active_requests.json",
-        Path("/tmp/ecosfera_active_requests.json"),
+        base_dir / filename,
+        Path.cwd() / filename,
+        Path("/tmp") / f"ecosfera_{filename}",
     ]
 
 
-def init_storage() -> None:
-    """Находит доступный для записи файл и загружает заявки в память."""
-    global REQUESTS_FILE, REQUESTS_CACHE
-
-    for path in _candidate_storage_paths():
+def _init_json_file(filename: str, default_value):
+    loaded = default_value
+    for path in _candidate_storage_paths(filename):
         if path.exists():
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(raw, list):
-                    REQUESTS_CACHE = raw
+                if isinstance(raw, type(default_value)):
+                    loaded = raw
                     break
             except Exception as exc:
                 logger.warning("Не удалось прочитать %s: %s", path, exc)
 
-    for path in _candidate_storage_paths():
+    chosen_path = None
+    for path in _candidate_storage_paths(filename):
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            test_payload = json.dumps(REQUESTS_CACHE, ensure_ascii=False, indent=2)
-            path.write_text(test_payload, encoding="utf-8")
-            REQUESTS_FILE = path
-            logger.info("Хранилище заявок готово: %s (загружено: %d)", path, len(REQUESTS_CACHE))
-            return
+            path.write_text(
+                json.dumps(loaded, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            chosen_path = path
+            break
         except Exception as exc:
             logger.warning("Путь %s недоступен для записи: %s", path, exc)
 
-    REQUESTS_FILE = None
-    logger.warning("Запись на диск недоступна — заявки хранятся в оперативной памяти (RAM).")
+    return loaded, chosen_path
+
+
+def init_storage() -> None:
+    """Находит доступные для записи файлы и загружает заявки, наличие и подписчиков."""
+    global REQUESTS_CACHE, REQUESTS_FILE, BOT_STATE, STATE_FILE
+
+    REQUESTS_CACHE, REQUESTS_FILE = _init_json_file("active_requests.json", [])
+    raw_state, STATE_FILE = _init_json_file(
+        "bot_state.json",
+        {"in_stock": True, "stock_count": None, "subscribers": []},
+    )
+
+    in_stock = bool(raw_state.get("in_stock", True))
+    raw_count = raw_state.get("stock_count", None)
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 0:
+        stock_count: int | None = raw_count
+        in_stock = stock_count > 0
+    else:
+        stock_count = 0 if not in_stock else None
+
+    subs_set: set[int] = set()
+    for uid in raw_state.get("subscribers", []):
+        if isinstance(uid, int) and uid > 0 and uid != ADMIN_ID:
+            subs_set.add(uid)
+
+    # Подтягиваем всех клиентов, которые уже оставляли заявки ранее
+    for req in REQUESTS_CACHE:
+        uid = req.get("user_id")
+        if isinstance(uid, int) and uid > 0 and uid != ADMIN_ID:
+            subs_set.add(uid)
+
+    BOT_STATE = {
+        "in_stock": in_stock,
+        "stock_count": stock_count,
+        "subscribers": sorted(subs_set),
+    }
+    save_bot_state()
+
+    logger.info(
+        "Хранилище готово | заявки: %d (%s) | наличие: %s (кол-во: %s) | подписчиков: %d (%s)",
+        len(REQUESTS_CACHE),
+        REQUESTS_FILE or "RAM",
+        "да" if BOT_STATE["in_stock"] else "нет",
+        BOT_STATE["stock_count"],
+        len(BOT_STATE["subscribers"]),
+        STATE_FILE or "RAM",
+    )
 
 
 def save_requests() -> None:
@@ -171,6 +228,79 @@ def save_requests() -> None:
         )
     except Exception as exc:
         logger.error("Ошибка записи %s: %s", REQUESTS_FILE, exc)
+
+
+def save_bot_state() -> None:
+    if STATE_FILE is None:
+        return
+    try:
+        STATE_FILE.write_text(
+            json.dumps(BOT_STATE, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        logger.error("Ошибка записи %s: %s", STATE_FILE, exc)
+
+
+def get_stock_count() -> int | None:
+    val = BOT_STATE.get("stock_count", None)
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
+    return None
+
+
+def is_in_stock() -> bool:
+    count = get_stock_count()
+    if count is not None:
+        return count > 0
+    return bool(BOT_STATE.get("in_stock", True))
+
+
+def set_stock_count(count: int) -> None:
+    safe_count = max(0, int(count))
+    BOT_STATE["stock_count"] = safe_count
+    BOT_STATE["in_stock"] = safe_count > 0
+    save_bot_state()
+
+
+def set_stock_status(in_stock: bool) -> None:
+    flag = bool(in_stock)
+    BOT_STATE["in_stock"] = flag
+    if not flag:
+        BOT_STATE["stock_count"] = 0
+    else:
+        # Если ранее стоял 0, сбрасываем на None (в наличии без конкретной цифры),
+        # а если уже указано число > 0 — сохраняем его.
+        cur = get_stock_count()
+        if cur == 0:
+            BOT_STATE["stock_count"] = None
+    save_bot_state()
+
+
+def format_stock_status_admin() -> str:
+    count = get_stock_count()
+    if not is_in_stock():
+        return "🔴 Закончились (0 шт.)"
+    if count is not None:
+        return f"🟢 В наличии ({count} шт.)"
+    return "🟢 В наличии (кол-во не указано)"
+
+
+def register_subscriber(user_id: int | None) -> None:
+    """Сохраняет ID клиента в базу для оповещений о наличии велосипедов."""
+    if not isinstance(user_id, int) or user_id <= 0 or user_id == ADMIN_ID:
+        return
+    subs = BOT_STATE.setdefault("subscribers", [])
+    if user_id not in subs:
+        subs.append(user_id)
+        save_bot_state()
+
+
+def get_subscribers() -> list[int]:
+    return [
+        uid for uid in BOT_STATE.get("subscribers", [])
+        if isinstance(uid, int) and uid > 0 and uid != ADMIN_ID
+    ]
 
 
 def add_request(entry: dict) -> dict:
@@ -204,7 +334,7 @@ def close_request_by_id(req_id: int, requester_id: int) -> dict | None:
     return None
 
 
-# ==================== УВЕДОМЛЕНИЯ О ЗАКРЫТИИ ====================
+# ==================== УВЕДОМЛЕНИЯ И РАССЫЛКА ====================
 async def notify_client_closed(bot: Bot, item: dict) -> bool:
     """Отправляет клиенту уведомление о том, что администратор закрыл его заявку."""
     target_user_id = item.get("user_id")
@@ -237,6 +367,57 @@ async def notify_client_closed(bot: Bot, item: dict) -> bool:
     except Exception as exc:
         logger.error("Ошибка уведомления клиента %s по заявке №%s: %s", target_user_id, req_id, exc)
         return False
+
+
+async def broadcast_stock_status(bot: Bot, in_stock: bool) -> tuple[int, int, int]:
+    """Оповещает всех сохраненных клиентов об изменении наличия велосипедов."""
+    subscribers = get_subscribers()
+    total = len(subscribers)
+    delivered = 0
+    failed = 0
+
+    if in_stock:
+        count = get_stock_count()
+        count_line = f"\n📦 <b>Свободно сейчас:</b> {count} шт." if (count is not None and count > 0) else ""
+        text = (
+            f"🟢 <b>Электровелосипеды {BIKE_MODEL} снова в наличии!</b>{count_line}\n\n"
+            "Свободные велосипеды готовы к выдаче. "
+            "Нажмите кнопку ниже, чтобы выбрать АКБ и оформить заявку."
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="⚡ Выбрать АКБ и оформить заявку", callback_data="restart")]
+            ]
+        )
+    else:
+        text = (
+            f"⛔ <b>Электровелосипеды {BIKE_MODEL} временно закончились</b>\n\n"
+            "Все свободные велосипеды сейчас разобраны. "
+            "Как только появятся новые — мы сразу сообщим вам в этом чате!"
+        )
+        kb = None
+
+    for uid in subscribers:
+        try:
+            await bot.send_message(chat_id=uid, text=text, reply_markup=kb)
+            delivered += 1
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after + 0.5)
+            try:
+                await bot.send_message(chat_id=uid, text=text, reply_markup=kb)
+                delivered += 1
+            except Exception:
+                failed += 1
+        except (TelegramForbiddenError, TelegramBadRequest):
+            failed += 1
+        except Exception as exc:
+            logger.warning("Ошибка рассылки пользователю %s: %s", uid, exc)
+            failed += 1
+
+        # Защита от лимитов Telegram (~20 сообщений/сек)
+        await asyncio.sleep(0.05)
+
+    return delivered, failed, total
 
 
 # ==================== УДАЛЕНИЕ И РЕДАКТИРОВАНИЕ СООБЩЕНИЙ ====================
@@ -290,14 +471,66 @@ async def track_message(state: FSMContext, *message_ids: int | None) -> None:
 
 
 # ==================== КЛАВИАТУРЫ ====================
-def battery_kb() -> InlineKeyboardMarkup:
+def battery_kb(user_id: int) -> InlineKeyboardMarkup:
+    is_admin = user_id == ADMIN_ID
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if is_in_stock() or is_admin:
+        for key, label in BATTERIES.items():
+            rows.append([InlineKeyboardButton(text=f"🔋 АКБ {label}", callback_data=f"bat:{key}")])
+
+    rows.append([InlineKeyboardButton(text="📋 Активные заявки", callback_data="active_list")])
+
+    if is_admin:
+        count = get_stock_count()
+        count_btn_label = (
+            f"🔢 Количество в наличии: {count} шт."
+            if count is not None
+            else "🔢 Указать количество в наличии"
+        )
+        rows.append([InlineKeyboardButton(text=count_btn_label, callback_data="stock:count_menu")])
+        rows.append([
+            InlineKeyboardButton(text="🔴 Закончились", callback_data="stock:out"),
+            InlineKeyboardButton(text="🟢 Появились", callback_data="stock:in"),
+        ])
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def stock_count_menu_text() -> str:
+    return (
+        f"🔢 <b>Количество велосипедов {BIKE_MODEL} в наличии</b>\n\n"
+        f"📦 Текущий статус: <b>{format_stock_status_admin()}</b>\n\n"
+        "Используйте кнопки ниже или просто <b>напишите нужное число</b> в чат "
+        "(например, <code>5</code> или <code>0</code>, если закончились)."
+    )
+
+
+def stock_count_kb() -> InlineKeyboardMarkup:
+    notify_action = "in" if is_in_stock() else "out"
+    notify_label = (
+        "📢 Оповестить клиентов (в наличии)"
+        if is_in_stock()
+        else "📢 Оповестить клиентов (закончились)"
+    )
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=f"🔋 АКБ {label}", callback_data=f"bat:{key}")]
-            for key, label in BATTERIES.items()
+            [
+                InlineKeyboardButton(text="➖ 1", callback_data="stock_adj:-1"),
+                InlineKeyboardButton(text="➕ 1", callback_data="stock_adj:+1"),
+                InlineKeyboardButton(text="0️⃣ Ноль", callback_data="stock_adj:0"),
+            ],
+            [InlineKeyboardButton(text=notify_label, callback_data=f"stock:{notify_action}")],
+            [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back:bat")],
         ]
-        + [
-            [InlineKeyboardButton(text="📋 Активные заявки", callback_data="active_list")]
+    )
+
+
+def stock_confirm_kb(action: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Да, оповестить всех клиентов", callback_data=f"stock_confirm:{action}")],
+            [InlineKeyboardButton(text="⬅️ Отмена", callback_data="back:bat")],
         ]
     )
 
@@ -343,7 +576,7 @@ def restart_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📋 Активные заявки", callback_data="active_list")],
-            [InlineKeyboardButton(text="🔄 Оформить еще одну заявку", callback_data="restart")],
+            [InlineKeyboardButton(text="🔄 В главное меню", callback_data="restart")],
         ]
     )
 
@@ -369,11 +602,31 @@ def active_requests_kb(items: list[dict], is_admin: bool) -> InlineKeyboardMarku
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def welcome_text() -> str:
-    return (
-        f"⚡ <b>Выкуп электровелосипеда {BIKE_MODEL}</b>\n\n"
-        "Оформите заявку за 30 секунд — выберите емкость аккумулятора:"
-    )
+def welcome_text(user_id: int) -> str:
+    is_admin = user_id == ADMIN_ID
+    count = get_stock_count()
+
+    if is_in_stock():
+        stock_line = f"\n📦 В наличии сейчас: <b>{count} шт.</b>" if (count is not None and count > 0) else ""
+        base = (
+            f"⚡ <b>Выкуп электровелосипеда {BIKE_MODEL}</b>{stock_line}\n\n"
+            "Оформите заявку за 30 секунд — выберите емкость аккумулятора:"
+        )
+    else:
+        base = (
+            f"⛔ <b>Электровелосипеды {BIKE_MODEL} временно закончились</b>\n\n"
+            "Сейчас все свободные велосипеды разобраны.\n"
+            "Как только появятся новые — бот сразу пришлет вам уведомление в этот чат!"
+        )
+
+    if is_admin:
+        subs_count = len(get_subscribers())
+        base += (
+            f"\n\n⚙️ <i>Админ-панель:</i>\n"
+            f"📦 Статус: <b>{format_stock_status_admin()}</b>\n"
+            f"👥 Клиентов в базе оповещений: <b>{subs_count}</b>"
+        )
+    return base
 
 
 def format_active_list(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -427,28 +680,164 @@ def format_active_list(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
 # ==================== ОБРАБОТЧИКИ ====================
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
+    user_id = message.from_user.id
+    register_subscriber(user_id)
     chat_id = message.chat.id
     await cleanup_tracked(bot, chat_id, state)
     await safe_delete(bot, chat_id, message.message_id)
     await state.clear()
     await state.set_state(BuyoutForm.choosing_battery)
-    sent = await message.answer(welcome_text(), reply_markup=battery_kb())
+    sent = await message.answer(welcome_text(user_id), reply_markup=battery_kb(user_id))
     await track_message(state, sent.message_id)
 
 
 @router.message(Command("active"))
 async def cmd_active(message: Message, state: FSMContext, bot: Bot) -> None:
+    user_id = message.from_user.id
+    register_subscriber(user_id)
     chat_id = message.chat.id
     await cleanup_tracked(bot, chat_id, state)
     await safe_delete(bot, chat_id, message.message_id)
     await state.clear()
-    text, kb = format_active_list(message.from_user.id)
+    text, kb = format_active_list(user_id)
     sent = await message.answer(text, reply_markup=kb)
     await track_message(state, sent.message_id)
 
 
+@router.callback_query(F.data == "stock:count_menu")
+async def cb_stock_count_menu(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+
+    await state.set_state(AdminForm.entering_stock_count)
+    msg = await safe_edit_text(
+        callback.message,
+        stock_count_menu_text(),
+        reply_markup=stock_count_kb(),
+    )
+    await track_message(state, msg.message_id)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("stock_adj:"))
+async def cb_stock_adjust(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+
+    delta = callback.data.split(":", 1)[1]
+    current = get_stock_count()
+
+    if delta == "0":
+        new_count = 0
+    elif delta == "+1":
+        new_count = (current if current is not None else 0) + 1
+    elif delta == "-1":
+        new_count = max(0, (current if current is not None else 1) - 1)
+    else:
+        await callback.answer("Неизвестная команда", show_alert=True)
+        return
+
+    set_stock_count(new_count)
+    await state.set_state(AdminForm.entering_stock_count)
+    msg = await safe_edit_text(
+        callback.message,
+        stock_count_menu_text(),
+        reply_markup=stock_count_kb(),
+    )
+    await track_message(state, msg.message_id)
+    await callback.answer(f"В наличии: {new_count} шт.")
+
+
+@router.callback_query(F.data.startswith("stock:"))
+async def cb_stock_prompt(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+
+    action = callback.data.split(":", 1)[1]
+    if action not in ("in", "out"):
+        await callback.answer("Неизвестное действие", show_alert=True)
+        return
+
+    await state.set_state(BuyoutForm.choosing_battery)
+    subs_count = len(get_subscribers())
+    count = get_stock_count()
+
+    if action == "out":
+        target_text = "🔴 <b>Велосипеды закончились (0 шт.)</b>"
+        already_note = (
+            "\n<i>(Сейчас уже стоит статус «Закончились» — уведомление уйдет повторно.)</i>"
+            if not is_in_stock()
+            else ""
+        )
+    else:
+        count_suffix = f" ({count} шт.)" if (count is not None and count > 0) else ""
+        target_text = f"🟢 <b>Велосипеды появились{count_suffix}</b>"
+        already_note = (
+            "\n<i>(Сейчас уже стоит статус «В наличии» — уведомление уйдет повторно.)</i>"
+            if is_in_stock()
+            else ""
+        )
+
+    msg = await safe_edit_text(
+        callback.message,
+        f"📢 <b>Подтверждение оповещения</b>\n\n"
+        f"Действие: {target_text}\n"
+        f"Получателей в базе: <b>{subs_count}</b>{already_note}\n\n"
+        "Переключить статус и отправить уведомление всем клиентам?",
+        reply_markup=stock_confirm_kb(action),
+    )
+    await track_message(state, msg.message_id)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("stock_confirm:"))
+async def cb_stock_confirm(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+
+    action = callback.data.split(":", 1)[1]
+    if action not in ("in", "out"):
+        await callback.answer("Неизвестное действие", show_alert=True)
+        return
+
+    new_in_stock = action == "in"
+    set_stock_status(new_in_stock)
+
+    await callback.answer("Отправляю уведомления клиентам...")
+    msg = await safe_edit_text(
+        callback.message,
+        "⏳ <b>Отправляю оповещение клиентам...</b>",
+        reply_markup=None,
+    )
+
+    delivered, failed, total = await broadcast_stock_status(bot, new_in_stock)
+
+    report_text = (
+        f"✅ <b>Статус обновлен: {format_stock_status_admin()}</b>\n\n"
+        f"👥 Всего клиентов в базе: <b>{total}</b>\n"
+        f"📩 Доставлено: <b>{delivered}</b>\n"
+        f"⚠️ Не доставлено (бот заблокирован): <b>{failed}</b>"
+    )
+    msg = await safe_edit_text(
+        msg,
+        report_text,
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back:bat")]
+            ]
+        ),
+    )
+    await track_message(state, msg.message_id)
+
+
 @router.callback_query(F.data == "active_list")
 async def cb_active_list(callback: CallbackQuery, state: FSMContext) -> None:
+    register_subscriber(callback.from_user.id)
+    await state.set_state(BuyoutForm.choosing_battery)
     text, kb = format_active_list(callback.from_user.id)
     msg = await safe_edit_text(callback.message, text, reply_markup=kb)
     await track_message(state, msg.message_id)
@@ -457,6 +846,7 @@ async def cb_active_list(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("close_req:"))
 async def cb_close_request(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    register_subscriber(callback.from_user.id)
     raw_id = callback.data.split(":", 1)[1]
     if not raw_id.isdigit():
         await callback.answer("Некорректный номер заявки", show_alert=True)
@@ -536,26 +926,39 @@ async def cb_close_request_from_card(callback: CallbackQuery, bot: Bot) -> None:
 
 @router.callback_query(F.data == "restart")
 async def cb_restart(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    user_id = callback.from_user.id
+    register_subscriber(user_id)
     chat_id = callback.message.chat.id
     await cleanup_tracked(bot, chat_id, state)
     await safe_delete(bot, chat_id, callback.message.message_id)
     await state.clear()
     await state.set_state(BuyoutForm.choosing_battery)
-    sent = await callback.message.answer(welcome_text(), reply_markup=battery_kb())
+    sent = await callback.message.answer(welcome_text(user_id), reply_markup=battery_kb(user_id))
     await track_message(state, sent.message_id)
     await callback.answer()
 
 
 @router.callback_query(F.data == "back:bat")
 async def cb_back_battery(callback: CallbackQuery, state: FSMContext) -> None:
+    user_id = callback.from_user.id
+    register_subscriber(user_id)
     await state.set_state(BuyoutForm.choosing_battery)
-    msg = await safe_edit_text(callback.message, welcome_text(), reply_markup=battery_kb())
+    msg = await safe_edit_text(callback.message, welcome_text(user_id), reply_markup=battery_kb(user_id))
     await track_message(state, msg.message_id)
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("bat:"))
 async def cb_select_battery(callback: CallbackQuery, state: FSMContext) -> None:
+    user_id = callback.from_user.id
+    register_subscriber(user_id)
+
+    if not is_in_stock() and user_id != ADMIN_ID:
+        await callback.answer("Сейчас все велосипеды разобраны. Мы сообщим, когда они появятся!", show_alert=True)
+        msg = await safe_edit_text(callback.message, welcome_text(user_id), reply_markup=battery_kb(user_id))
+        await track_message(state, msg.message_id)
+        return
+
     bat_key = callback.data.split(":", 1)[1]
     if bat_key not in BATTERIES or bat_key not in TARIFFS_BY_BATTERY:
         await callback.answer("Неизвестный вариант АКБ", show_alert=True)
@@ -583,6 +986,15 @@ async def cb_select_battery(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("tar:"))
 async def cb_select_tariff(callback: CallbackQuery, state: FSMContext) -> None:
+    user_id = callback.from_user.id
+    register_subscriber(user_id)
+
+    if not is_in_stock() and user_id != ADMIN_ID:
+        await callback.answer("Сейчас все велосипеды разобраны. Мы сообщим, когда они появятся!", show_alert=True)
+        msg = await safe_edit_text(callback.message, welcome_text(user_id), reply_markup=battery_kb(user_id))
+        await track_message(state, msg.message_id)
+        return
+
     parts = callback.data.split(":")
     if len(parts) != 3:
         await callback.answer("Некорректные данные тарифа", show_alert=True)
@@ -662,8 +1074,53 @@ async def cb_skip_custom_note(callback: CallbackQuery, state: FSMContext) -> Non
     await callback.answer()
 
 
+@router.message(F.text == "❌ Отмена")
+async def msg_cancel(message: Message, state: FSMContext, bot: Bot) -> None:
+    user_id = message.from_user.id
+    register_subscriber(user_id)
+    chat_id = message.chat.id
+    await cleanup_tracked(bot, chat_id, state)
+    await safe_delete(bot, chat_id, message.message_id)
+    await state.clear()
+    await state.set_state(BuyoutForm.choosing_battery)
+    cancel_notice = await message.answer("Заявка отменена.", reply_markup=ReplyKeyboardRemove())
+    await safe_delete(bot, chat_id, cancel_notice.message_id)
+    sent = await message.answer(welcome_text(user_id), reply_markup=battery_kb(user_id))
+    await track_message(state, sent.message_id)
+
+
+@router.message(AdminForm.entering_stock_count)
+async def msg_receive_stock_count(message: Message, state: FSMContext, bot: Bot) -> None:
+    if message.from_user.id != ADMIN_ID:
+        await state.clear()
+        return
+
+    chat_id = message.chat.id
+    raw = (message.text or "").strip()
+    await safe_delete(bot, chat_id, message.message_id)
+
+    if not raw.isdigit() or int(raw) > 9999:
+        warn = await message.answer(
+            "Пожалуйста, введите целое число от 0 до 9999 (например, <code>5</code> или <code>0</code>)."
+        )
+        await track_message(state, warn.message_id)
+        return
+
+    new_count = int(raw)
+    set_stock_count(new_count)
+
+    await cleanup_tracked(bot, chat_id, state)
+    await state.set_state(AdminForm.entering_stock_count)
+    sent = await message.answer(
+        stock_count_menu_text(),
+        reply_markup=stock_count_kb(),
+    )
+    await track_message(state, sent.message_id)
+
+
 @router.message(BuyoutForm.entering_custom_note)
 async def msg_receive_custom_note(message: Message, state: FSMContext, bot: Bot) -> None:
+    register_subscriber(message.from_user.id)
     if not message.text or not message.text.strip():
         warn = await message.answer(
             "Пожалуйста, напишите ваши пожелания текстом или нажмите кнопку «Пропустить» выше."
@@ -684,22 +1141,12 @@ async def msg_receive_custom_note(message: Message, state: FSMContext, bot: Bot)
     await track_message(state, prompt_msg.message_id)
 
 
-@router.message(F.text == "❌ Отмена")
-async def msg_cancel(message: Message, state: FSMContext, bot: Bot) -> None:
-    chat_id = message.chat.id
-    await cleanup_tracked(bot, chat_id, state)
-    await safe_delete(bot, chat_id, message.message_id)
-    await state.clear()
-    await state.set_state(BuyoutForm.choosing_battery)
-    cancel_notice = await message.answer("Заявка отменена.", reply_markup=ReplyKeyboardRemove())
-    await safe_delete(bot, chat_id, cancel_notice.message_id)
-    sent = await message.answer(welcome_text(), reply_markup=battery_kb())
-    await track_message(state, sent.message_id)
-
-
 @router.message(BuyoutForm.entering_phone)
 async def msg_receive_phone(message: Message, state: FSMContext, bot: Bot) -> None:
+    user = message.from_user
+    register_subscriber(user.id)
     chat_id = message.chat.id
+
     if message.contact and message.contact.phone_number:
         phone = message.contact.phone_number.strip()
         if not phone.startswith("+"):
@@ -722,7 +1169,6 @@ async def msg_receive_phone(message: Message, state: FSMContext, bot: Bot) -> No
         return
 
     data = await state.get_data()
-    user = message.from_user
 
     bat_raw = str(data.get("battery_label", "—"))
     tariff_raw = str(data.get("tariff_title", "—"))
