@@ -101,6 +101,68 @@ TARIFFS_BY_BATTERY = {
         },
     },
 }
+
+# Интерактивные ответы на частые вопросы (FAQ)
+FAQ_ITEMS = {
+    "q1": {
+        "button": "📄 Документы и требования",
+        "title": "📄 Документы и требования",
+        "answer": (
+            "• Нужен <b>паспорт</b>.\n"
+            "• Минимальный возраст — <b>от 18 лет</b>.\n"
+            "• Ограничений по гражданству <b>нет</b>."
+        ),
+    },
+    "q2": {
+        "button": "💵 Оплата при получении",
+        "title": "💵 Оплата при получении",
+        "answer": (
+            "При получении вы оплачиваете <b>только первую неделю</b>."
+        ),
+    },
+    "q3": {
+        "button": "🗓 График и способы оплаты",
+        "title": "🗓 График и способы оплаты",
+        "answer": (
+            "• Оплата происходит <b>раз в 7 дней</b> (расчет идет по календарным неделям).\n"
+            "• Способы оплаты: <b>перевод</b> или <b>наличные</b>."
+        ),
+    },
+    "q4": {
+        "button": "🔧 Ремонт и обслуживание",
+        "title": "🔧 Ремонт и обслуживание",
+        "answer": (
+            "Электровелосипед выдается <b>абсолютно новым</b>.\n"
+            "Все поломки и обслуживание в процессе эксплуатации оплачивает клиент."
+        ),
+    },
+    "q5": {
+        "button": "🎒 Что входит в комплект",
+        "title": "🎒 Что входит в комплект",
+        "answer": (
+            "В комплект входят:\n"
+            "• <b>Зарядное устройство</b>\n"
+            "• <b>Аккумулятор (АКБ)</b>\n"
+            "• <b>Багажник</b> (если нужно)"
+        ),
+    },
+    "q6": {
+        "button": "⚡ Досрочный выкуп и возврат",
+        "title": "⚡ Досрочный выкуп и возврат",
+        "answer": (
+            "• <b>Досрочный выкуп:</b> закрыть раньше срока можно, скидка обговаривается индивидуально.\n"
+            "• <b>Возврат раньше срока:</b> ранее оплаченная сумма идет в счет арендной платы и не возвращается."
+        ),
+    },
+    "q7": {
+        "button": "📍 Где и когда забирать",
+        "title": "📍 Где и когда забирать",
+        "answer": (
+            "• <b>Адрес:</b> г. Челябинск, микрорайон Парковый 1.\n"
+            "• <b>График работы:</b> круглосуточно (24/7)."
+        ),
+    },
+}
 # ===================================================
 
 logging.basicConfig(
@@ -269,8 +331,6 @@ def set_stock_status(in_stock: bool) -> None:
     if not flag:
         BOT_STATE["stock_count"] = 0
     else:
-        # Если ранее стоял 0, сбрасываем на None (в наличии без конкретной цифры),
-        # а если уже указано число > 0 — сохраняем его.
         cur = get_stock_count()
         if cur == 0:
             BOT_STATE["stock_count"] = None
@@ -480,6 +540,7 @@ def battery_kb(user_id: int) -> InlineKeyboardMarkup:
             rows.append([InlineKeyboardButton(text=f"🔋 АКБ {label}", callback_data=f"bat:{key}")])
 
     rows.append([InlineKeyboardButton(text="📋 Активные заявки", callback_data="active_list")])
+    rows.append([InlineKeyboardButton(text="❓ Частые вопросы", callback_data="faq:menu")])
 
     if is_admin:
         count = get_stock_count()
@@ -495,6 +556,32 @@ def battery_kb(user_id: int) -> InlineKeyboardMarkup:
         ])
 
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def faq_menu_text() -> str:
+    return (
+        "❓ <b>Частые вопросы</b>\n\n"
+        "Выберите интересующий вопрос, чтобы посмотреть ответ:"
+    )
+
+
+def faq_menu_kb() -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=item["button"], callback_data=f"faq:{key}")]
+        for key, item in FAQ_ITEMS.items()
+    ]
+    rows.append([InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back:bat")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def faq_answer_kb() -> InlineKeyboardMarkup:
+    main_btn_label = "⚡ Перейти к выбору АКБ" if is_in_stock() else "⬅️ В главное меню"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ К списку вопросов", callback_data="faq:menu")],
+            [InlineKeyboardButton(text=main_btn_label, callback_data="back:bat")],
+        ]
+    )
 
 
 def stock_count_menu_text() -> str:
@@ -576,6 +663,7 @@ def restart_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📋 Активные заявки", callback_data="active_list")],
+            [InlineKeyboardButton(text="❓ Частые вопросы", callback_data="faq:menu")],
             [InlineKeyboardButton(text="🔄 В главное меню", callback_data="restart")],
         ]
     )
@@ -702,6 +790,44 @@ async def cmd_active(message: Message, state: FSMContext, bot: Bot) -> None:
     text, kb = format_active_list(user_id)
     sent = await message.answer(text, reply_markup=kb)
     await track_message(state, sent.message_id)
+
+
+@router.message(Command("faq"))
+async def cmd_faq(message: Message, state: FSMContext, bot: Bot) -> None:
+    user_id = message.from_user.id
+    register_subscriber(user_id)
+    chat_id = message.chat.id
+    await cleanup_tracked(bot, chat_id, state)
+    await safe_delete(bot, chat_id, message.message_id)
+    await state.clear()
+    await state.set_state(BuyoutForm.choosing_battery)
+    sent = await message.answer(faq_menu_text(), reply_markup=faq_menu_kb())
+    await track_message(state, sent.message_id)
+
+
+@router.callback_query(F.data == "faq:menu")
+async def cb_faq_menu(callback: CallbackQuery, state: FSMContext) -> None:
+    register_subscriber(callback.from_user.id)
+    await state.set_state(BuyoutForm.choosing_battery)
+    msg = await safe_edit_text(callback.message, faq_menu_text(), reply_markup=faq_menu_kb())
+    await track_message(state, msg.message_id)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("faq:"))
+async def cb_faq_item(callback: CallbackQuery, state: FSMContext) -> None:
+    register_subscriber(callback.from_user.id)
+    key = callback.data.split(":", 1)[1]
+    item = FAQ_ITEMS.get(key)
+    if not item:
+        await callback.answer("Вопрос не найден", show_alert=True)
+        return
+
+    await state.set_state(BuyoutForm.choosing_battery)
+    text = f"<b>{item['title']}</b>\n\n{item['answer']}"
+    msg = await safe_edit_text(callback.message, text, reply_markup=faq_answer_kb())
+    await track_message(state, msg.message_id)
+    await callback.answer()
 
 
 @router.callback_query(F.data == "stock:count_menu")
@@ -1249,6 +1375,7 @@ async def setup_bot_commands(bot: Bot) -> None:
     commands = [
         BotCommand(command="start", description="Выбрать АКБ и оформить выкуп"),
         BotCommand(command="active", description="Активные заявки"),
+        BotCommand(command="faq", description="Частые вопросы"),
     ]
     try:
         await bot.set_my_commands(commands, scope=BotCommandScopeDefault())
